@@ -1,0 +1,6 @@
+.streamlit/secrets.toml
+workout_data.db
+workout_data.db-wal
+workout_data.db-shm
+venv/
+__pycache__/
