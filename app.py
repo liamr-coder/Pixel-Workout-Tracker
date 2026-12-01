@@ -72,6 +72,7 @@ GENERIC_ANATOMY_FALLBACK = {
 }
 
 ALLOWED_SOFT_DELETE_TABLES = {"mesocycles", "workout_days", "exercises"}
+OVERVIEW_TAB_LABEL = "📊 Block Overview"
 
 
 def standardise_exercise_name(name):
@@ -85,6 +86,19 @@ def clean_cell(val) -> str:
     if val is None or pd.isna(val):
         return ""
     return str(val).strip()
+
+
+def compute_text_column_width(
+    values,
+    header: str,
+    char_px: float = 9.0,
+    padding_px: int = 40,
+    min_px: int = 130,
+    max_px: int = 520,
+) -> int:
+    """Dynamically size a st.data_editor text column to prevent truncation."""
+    lengths = [len(header)] + [len(str(v).strip()) for v in values if v is not None]
+    return min(max(int(max(lengths) * char_px) + padding_px, min_px), max_px)
 
 
 @st.cache_data
@@ -123,6 +137,7 @@ def _resolve_database_url() -> str:
 
 
 def init_db(engine):
+    # Purely additive DDL: preserves all existing athlete profiles and training records
     ddl_statements = [
         """CREATE TABLE IF NOT EXISTS users (
             id SERIAL PRIMARY KEY,
@@ -174,6 +189,14 @@ def init_db(engine):
             borg_rpe INTEGER,
             UNIQUE(mesocycle_id, week_num, day_id)
         )""",
+        """CREATE TABLE IF NOT EXISTS app_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_user_id INTEGER,
+            last_meso_id INTEGER,
+            last_week_num INTEGER,
+            last_day_id INTEGER,
+            last_tab_name TEXT
+        )""",
         "CREATE INDEX IF NOT EXISTS idx_mesocycles_user ON mesocycles(user_id) WHERE is_deleted = 0",
         "CREATE INDEX IF NOT EXISTS idx_workout_days_meso ON workout_days(mesocycle_id) WHERE is_deleted = 0",
         "CREATE INDEX IF NOT EXISTS idx_exercises_day ON exercises(day_id) WHERE is_deleted = 0",
@@ -212,6 +235,67 @@ def execute_write(query_sql: str, params: dict | None = None):
     with engine.begin() as conn:
         conn.execute(text(query_sql), params or {})
     fetch_df.clear()
+
+
+def load_persisted_nav() -> dict:
+    """Read last-visited navigation state once per cold session boot."""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT last_user_id, last_meso_id, last_week_num, last_day_id, last_tab_name FROM app_state WHERE id = 1")
+        ).mappings().first()
+    if not row:
+        return {
+            "last_user_id": None,
+            "last_meso_id": None,
+            "last_week_num": None,
+            "last_day_id": None,
+            "last_tab_name": None,
+        }
+    return dict(row)
+
+
+def persist_nav_if_changed(
+    user_id: int | None,
+    meso_id: int | None,
+    week_num: int | None,
+    day_id: int | None,
+    tab_name: str | None,
+):
+    """Persist navigation state without invalidating data caches, only when mutated."""
+    candidate = (user_id, meso_id, week_num, day_id, tab_name)
+    if st.session_state.get("_last_persisted_nav") == candidate:
+        return
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO app_state (id, last_user_id, last_meso_id, last_week_num, last_day_id, last_tab_name)
+                VALUES (1, :uid, :mid, :wk, :did, :tname)
+                ON CONFLICT (id) DO UPDATE SET
+                    last_user_id = EXCLUDED.last_user_id,
+                    last_meso_id = EXCLUDED.last_meso_id,
+                    last_week_num = EXCLUDED.last_week_num,
+                    last_day_id = EXCLUDED.last_day_id,
+                    last_tab_name = EXCLUDED.last_tab_name
+                """
+            ),
+            {
+                "uid": int(user_id) if user_id is not None else None,
+                "mid": int(meso_id) if meso_id is not None else None,
+                "wk": int(week_num) if week_num is not None else None,
+                "did": int(day_id) if day_id is not None else None,
+                "tname": str(tab_name) if tab_name is not None else None,
+            },
+        )
+    st.session_state._last_persisted_nav = candidate
+    st.session_state.saved_nav = {
+        "last_user_id": user_id,
+        "last_meso_id": meso_id,
+        "last_week_num": week_num,
+        "last_day_id": day_id,
+        "last_tab_name": tab_name,
+    }
 
 
 def batch_upsert_set_logs(rows: list[tuple]):
@@ -271,6 +355,21 @@ def execute_soft_delete(table: str, item_id: int, item_name: str):
         st.session_state.undo_stack.pop(0)
 
 
+# --- HYDRATE LAST SCREEN ON COLD BOOT ---
+if "nav_initialised" not in st.session_state:
+    saved = load_persisted_nav()
+    st.session_state.saved_nav = saved
+    st.session_state._last_persisted_nav = (
+        saved["last_user_id"],
+        saved["last_meso_id"],
+        saved["last_week_num"],
+        saved["last_day_id"],
+        saved["last_tab_name"],
+    )
+    st.session_state.nav_initialised = True
+
+saved_nav = st.session_state.saved_nav
+
 # --- SIDEBAR: ATHLETE & UNDO MANAGEMENT ---
 with st.sidebar:
     st.header("👤 Athlete Management")
@@ -281,11 +380,22 @@ with st.sidebar:
         active_user_id = None
     else:
         user_options = {int(uid): name for uid, name in zip(users_df["id"], users_df["name"])}
+        user_ids = list(user_options.keys())
+        default_user_idx = (
+            user_ids.index(saved_nav["last_user_id"])
+            if saved_nav.get("last_user_id") in user_ids
+            else 0
+        )
+        if "active_user_select" in st.session_state and st.session_state["active_user_select"] not in user_ids:
+            st.session_state["active_user_select"] = user_ids[0]
+
         active_user_id = int(
             st.selectbox(
                 "Active Athlete Profile",
-                options=list(user_options.keys()),
+                options=user_ids,
+                index=default_user_idx,
                 format_func=lambda x: user_options[x],
+                key="active_user_select",
             )
         )
 
@@ -383,19 +493,49 @@ col1, col2, col3 = st.columns([2, 1, 1])
 
 with col1:
     meso_options = {int(mid): name for mid, name in zip(mesos_df["id"], mesos_df["name"])}
+    meso_ids = list(meso_options.keys())
+    meso_key = f"meso_select_{active_user_id}"
+    default_meso_idx = (
+        meso_ids.index(saved_nav["last_meso_id"])
+        if saved_nav.get("last_meso_id") in meso_ids
+        else 0
+    )
+    if meso_key in st.session_state and st.session_state[meso_key] not in meso_ids:
+        st.session_state[meso_key] = meso_ids[0]
+
     selected_meso_id = int(
         st.selectbox(
             "Select Block",
-            options=list(meso_options.keys()),
+            options=meso_ids,
+            index=default_meso_idx,
             format_func=lambda x: meso_options[x],
+            key=meso_key,
         )
     )
     total_weeks = int(mesos_df[mesos_df["id"] == selected_meso_id]["total_weeks"].values[0])
 
 with col2:
     week_options = list(range(1, total_weeks + 1))
+    week_key = f"week_select_{selected_meso_id}"
+    default_week_idx = (
+        week_options.index(saved_nav["last_week_num"])
+        if (
+            saved_nav.get("last_meso_id") == selected_meso_id
+            and saved_nav.get("last_week_num") in week_options
+        )
+        else 0
+    )
+    if week_key in st.session_state and st.session_state[week_key] not in week_options:
+        st.session_state[week_key] = week_options[-1]
+
     selected_week = int(
-        st.selectbox("Select Microcycle", options=week_options, format_func=lambda x: f"Microcycle {x}")
+        st.selectbox(
+            "Select Microcycle",
+            options=week_options,
+            index=default_week_idx,
+            format_func=lambda x: f"Microcycle {x}",
+            key=week_key,
+        )
     )
 
 with col3:
@@ -448,168 +588,194 @@ with st.expander("➕ Add/Remove Workout Days"):
                 )
                 st.rerun()
 
-tab_names = ["📊 Block Overview"] + days_df["day_name"].tolist()
-tabs = st.tabs(tab_names)
+day_id_to_name = {int(row["id"]): str(row["day_name"]) for _, row in days_df.iterrows()}
+day_name_to_id = {str(row["day_name"]): int(row["id"]) for _, row in days_df.iterrows()}
+tab_names = [OVERVIEW_TAB_LABEL] + days_df["day_name"].tolist()
+
+# Resolve default tab from persisted database state
+default_tab = OVERVIEW_TAB_LABEL
+if saved_nav.get("last_meso_id") == selected_meso_id:
+    if saved_nav.get("last_day_id") in day_id_to_name:
+        default_tab = day_id_to_name[saved_nav["last_day_id"]]
+    elif saved_nav.get("last_tab_name") in tab_names:
+        default_tab = saved_nav["last_tab_name"]
+
+tab_key = f"active_tab_{selected_meso_id}"
+if tab_key in st.session_state and st.session_state[tab_key] not in tab_names:
+    st.session_state[tab_key] = OVERVIEW_TAB_LABEL
+
+tabs = st.tabs(tab_names, default=default_tab, key=tab_key, on_change="rerun")
+
+active_tab_name = st.session_state.get(tab_key, default_tab)
+active_day_id = day_name_to_id.get(active_tab_name)
+persist_nav_if_changed(
+    user_id=active_user_id,
+    meso_id=selected_meso_id,
+    week_num=selected_week,
+    day_id=active_day_id,
+    tab_name=active_tab_name,
+)
 
 # --- TAB 0: ADVANCED DASHBOARD ---
 with tabs[0]:
-    st.header(f"{meso_options[selected_meso_id]} - Progression Metrics")
+    if tabs[0].open is not False:
+        st.header(f"{meso_options[selected_meso_id]} - Progression Metrics")
 
-    vol_query = """
-        SELECT sl.week_num, sl.actual_weight, sl.actual_reps, e.name AS exercise_name, e.target_rir, wd.day_name
-        FROM set_logs sl
-        JOIN exercises e ON sl.exercise_id = e.id
-        JOIN workout_days wd ON e.day_id = wd.id
-        WHERE wd.mesocycle_id = :mid AND e.is_deleted = 0 AND wd.is_deleted = 0
-    """
-    vol_df = fetch_df(vol_query, {"mid": selected_meso_id})
-    metrics_df = fetch_df(
+        vol_query = """
+            SELECT sl.week_num, sl.actual_weight, sl.actual_reps, e.name AS exercise_name, e.target_rir, wd.day_name
+            FROM set_logs sl
+            JOIN exercises e ON sl.exercise_id = e.id
+            JOIN workout_days wd ON e.day_id = wd.id
+            WHERE wd.mesocycle_id = :mid AND e.is_deleted = 0 AND wd.is_deleted = 0
         """
-        SELECT week_num, AVG(body_mass) AS avg_mass, AVG(borg_rpe) AS avg_rpe
-        FROM daily_metrics
-        WHERE mesocycle_id = :mid
-        GROUP BY week_num
-        """,
-        {"mid": selected_meso_id},
-    )
+        vol_df = fetch_df(vol_query, {"mid": selected_meso_id})
+        metrics_df = fetch_df(
+            """
+            SELECT week_num, AVG(body_mass) AS avg_mass, AVG(borg_rpe) AS avg_rpe
+            FROM daily_metrics
+            WHERE mesocycle_id = :mid
+            GROUP BY week_num
+            """,
+            {"mid": selected_meso_id},
+        )
 
-    if vol_df.empty:
-        st.info("No training data has been logged for this block yet. Complete your sessions to view progression analytics.")
-    else:
-        vol_df = vol_df.copy()
-        vol_df["weight_val"] = vol_df["actual_weight"].astype(str).str.extract(r"([-+]?\d*\.\d+|\d+)", expand=False).astype(float).fillna(0.0)
-        vol_df["reps_val"] = vol_df["actual_reps"].astype(str).str.extract(r"([-+]?\d*\.\d+|\d+)", expand=False).astype(float).fillna(0.0)
-        vol_df["rir_val"] = vol_df["target_rir"].astype(str).str.extract(r"([-+]?\d*\.\d+|\d+)", expand=False).astype(float).fillna(0.0)
+        if vol_df.empty:
+            st.info("No training data has been logged for this block yet. Complete your sessions to view progression analytics.")
+        else:
+            vol_df = vol_df.copy()
+            vol_df["weight_val"] = vol_df["actual_weight"].astype(str).str.extract(r"([-+]?\d*\.\d+|\d+)", expand=False).astype(float).fillna(0.0)
+            vol_df["reps_val"] = vol_df["actual_reps"].astype(str).str.extract(r"([-+]?\d*\.\d+|\d+)", expand=False).astype(float).fillna(0.0)
+            vol_df["rir_val"] = vol_df["target_rir"].astype(str).str.extract(r"([-+]?\d*\.\d+|\d+)", expand=False).astype(float).fillna(0.0)
 
-        vol_df["volume_load"] = vol_df["weight_val"] * vol_df["reps_val"]
-        vol_df = vol_df[vol_df["volume_load"] > 0].copy()
+            vol_df["volume_load"] = vol_df["weight_val"] * vol_df["reps_val"]
+            vol_df = vol_df[vol_df["volume_load"] > 0].copy()
 
-        theoretical_reps = vol_df["reps_val"] + vol_df["rir_val"]
-        vol_df["e1RM"] = vol_df["weight_val"] * (1 + 0.0333 * theoretical_reps)
-        vol_df.loc[(vol_df["weight_val"] == 0) | (vol_df["reps_val"] == 0), "e1RM"] = 0
+            theoretical_reps = vol_df["reps_val"] + vol_df["rir_val"]
+            vol_df["e1RM"] = vol_df["weight_val"] * (1 + 0.0333 * theoretical_reps)
+            vol_df.loc[(vol_df["weight_val"] == 0) | (vol_df["reps_val"] == 0), "e1RM"] = 0
 
-        kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-        kpi1.metric("Total Volume Lifted", f"{vol_df['volume_load'].sum():,.0f} kg")
-        kpi2.metric("Sets Completed", f"{len(vol_df)}")
-        avg_overall_bm = metrics_df["avg_mass"].mean() if not metrics_df.empty and pd.notna(metrics_df["avg_mass"].mean()) else 0
-        kpi3.metric("Avg Body Mass", f"{avg_overall_bm:.1f} kg" if avg_overall_bm > 0 else "---")
-        kpi4.metric("Avg Borg Readiness", f"{metrics_df['avg_rpe'].mean():.1f} / 10" if not metrics_df.empty and pd.notna(metrics_df["avg_rpe"].mean()) else "---")
-        st.divider()
+            kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+            kpi1.metric("Total Volume Lifted", f"{vol_df['volume_load'].sum():,.0f} kg")
+            kpi2.metric("Sets Completed", f"{len(vol_df)}")
+            avg_overall_bm = metrics_df["avg_mass"].mean() if not metrics_df.empty and pd.notna(metrics_df["avg_mass"].mean()) else 0
+            kpi3.metric("Avg Body Mass", f"{avg_overall_bm:.1f} kg" if avg_overall_bm > 0 else "---")
+            kpi4.metric("Avg Borg Readiness", f"{metrics_df['avg_rpe'].mean():.1f} / 10" if not metrics_df.empty and pd.notna(metrics_df["avg_rpe"].mean()) else "---")
+            st.divider()
 
-        radar_col1, radar_col2 = st.columns(2)
-        weekly_vol_df = vol_df[vol_df["week_num"] == selected_week]
+            radar_col1, radar_col2 = st.columns(2)
+            weekly_vol_df = vol_df[vol_df["week_num"] == selected_week]
 
-        muscle_vols = {}
-        for _, row in weekly_vol_df.iterrows():
-            ex_name = standardise_exercise_name(row["exercise_name"])
-            distribution = None
+            muscle_vols = {}
+            for _, row in weekly_vol_df.iterrows():
+                ex_name = standardise_exercise_name(row["exercise_name"])
+                distribution = None
 
-            if ex_name in ANATOMY_MAP:
-                distribution = ANATOMY_MAP[ex_name]
-            else:
-                for db_name in sorted(ANATOMY_MAP.keys(), key=len, reverse=True):
-                    if db_name in ex_name:
-                        distribution = ANATOMY_MAP[db_name]
-                        break
-
-            if not distribution:
-                for gen_name in sorted(GENERIC_ANATOMY_FALLBACK.keys(), key=len, reverse=True):
-                    if gen_name in ex_name:
-                        distribution = GENERIC_ANATOMY_FALLBACK[gen_name]
-                        break
-
-            if distribution:
-                for muscle, fraction in distribution.items():
-                    muscle_vols[muscle] = muscle_vols.get(muscle, 0) + (1 * fraction)
-
-        upper_body_muscles = ["Chest", "Front Delt", "Lateral Delt", "Rear Delt", "Abdominals", "Upper Back", "Lats", "Biceps", "Triceps", "Forearms", "Erectors"]
-        lower_body_muscles = ["Quads", "Hamstrings", "Calves", "Adductors", "Abductors", "Glutes"]
-
-        with radar_col1:
-            st.subheader(f"Upper Body Allocation (Week {selected_week})")
-            upper_vols = {m: muscle_vols.get(m, 0) for m in upper_body_muscles}
-            if sum(upper_vols.values()) > 0:
-                radar_df_u = pd.DataFrame(dict(r=list(upper_vols.values()), theta=list(upper_vols.keys())))
-                fig_u = px.line_polar(radar_df_u, r="r", theta="theta", line_close=True, markers=True, color_discrete_sequence=["#4C78A8"])
-                fig_u.update_traces(fill="toself", fillcolor="rgba(76, 120, 168, 0.4)")
-                fig_u.update_layout(polar=dict(radialaxis=dict(visible=True)), showlegend=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
-                st.plotly_chart(fig_u, use_container_width=True)
-            else:
-                st.caption("No upper body volume logged in this microcycle.")
-
-        with radar_col2:
-            st.subheader(f"Lower Body Allocation (Week {selected_week})")
-            lower_vols = {m: muscle_vols.get(m, 0) for m in lower_body_muscles}
-            if sum(lower_vols.values()) > 0:
-                radar_df_l = pd.DataFrame(dict(r=list(lower_vols.values()), theta=list(lower_vols.keys())))
-                fig_l = px.line_polar(radar_df_l, r="r", theta="theta", line_close=True, markers=True, color_discrete_sequence=["#54A24B"])
-                fig_l.update_traces(fill="toself", fillcolor="rgba(84, 162, 75, 0.4)")
-                fig_l.update_layout(polar=dict(radialaxis=dict(visible=True)), showlegend=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
-                st.plotly_chart(fig_l, use_container_width=True)
-            else:
-                st.caption("No lower body volume logged in this microcycle.")
-
-        st.divider()
-
-        st.subheader("📈 Strength Adaptation: e1RM Progression")
-        st.caption("Tracking true neuromuscular adaptation via Epley Formula (factoring Reps in Reserve) alongside absolute load.")
-
-        unique_exercises = vol_df["exercise_name"].unique()
-        if len(unique_exercises) > 0:
-            c_select, c_metric = st.columns([1, 1])
-            with c_select:
-                sel_ex = st.selectbox("Select Movement to Analyse", unique_exercises)
-
-            ex_trend = vol_df[vol_df["exercise_name"] == sel_ex].groupby("week_num").agg(
-                Max_e1RM=("e1RM", "max"),
-                Max_Weight=("weight_val", "max"),
-            ).reset_index()
-
-            max_e1rm_achieved = ex_trend["Max_e1RM"].max()
-
-            with c_metric:
-                u_age = active_user_data["age"]
-                u_height = active_user_data["height"]
-                u_gender = active_user_data["gender"]
-
-                if avg_overall_bm > 0 and pd.notna(u_age) and pd.notna(u_height) and pd.notna(u_gender):
-                    pop_norm = anthropometric_norm_model(sel_ex, int(u_age), float(u_height), str(u_gender), float(avg_overall_bm))
-                    if pop_norm:
-                        diff_pct = ((max_e1rm_achieved - pop_norm) / pop_norm) * 100
-                        diff_str = f"+{diff_pct:.1f}%" if diff_pct > 0 else f"{diff_pct:.1f}%"
-                        st.metric(label=f"Strength vs Population Baseline ({sel_ex.title()})", value=f"{max_e1rm_achieved:.1f} kg", delta=diff_str)
-                        st.caption(f"*Expected baseline for {str(u_gender).lower()}, age {int(u_age)}: ~{pop_norm:.1f} kg*")
-                    else:
-                        st.caption("Normative demographic data unavailable for this specific isolation movement.")
+                if ex_name in ANATOMY_MAP:
+                    distribution = ANATOMY_MAP[ex_name]
                 else:
-                    st.info("Log your daily body mass in the microcycle tabs to generate anthropometric comparisons.")
+                    for db_name in sorted(ANATOMY_MAP.keys(), key=len, reverse=True):
+                        if db_name in ex_name:
+                            distribution = ANATOMY_MAP[db_name]
+                            break
 
-            fig_e1rm = go.Figure()
-            fig_e1rm.add_trace(go.Scatter(
-                x=ex_trend["week_num"],
-                y=ex_trend["Max_e1RM"],
-                mode="lines+markers",
-                name="Estimated 1RM (e1RM)",
-                line=dict(color="#F58518", width=4),
-                marker=dict(size=10, symbol="circle"),
-            ))
-            fig_e1rm.add_trace(go.Scatter(
-                x=ex_trend["week_num"],
-                y=ex_trend["Max_Weight"],
-                mode="lines+markers",
-                name="Heaviest Working Load",
-                line=dict(color="#888888", width=2, dash="dash"),
-                marker=dict(size=8, symbol="square"),
-            ))
-            fig_e1rm.update_layout(
-                xaxis=dict(tickmode="linear", dtick=1, title="Microcycle (Week)", showgrid=False),
-                yaxis=dict(title="Load (kg)", showgrid=True, gridcolor="rgba(255,255,255,0.1)"),
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                margin=dict(l=0, r=0, t=40, b=0),
-            )
-            st.plotly_chart(fig_e1rm, use_container_width=True)
+                if not distribution:
+                    for gen_name in sorted(GENERIC_ANATOMY_FALLBACK.keys(), key=len, reverse=True):
+                        if gen_name in ex_name:
+                            distribution = GENERIC_ANATOMY_FALLBACK[gen_name]
+                            break
+
+                if distribution:
+                    for muscle, fraction in distribution.items():
+                        muscle_vols[muscle] = muscle_vols.get(muscle, 0) + (1 * fraction)
+
+            upper_body_muscles = ["Chest", "Front Delt", "Lateral Delt", "Rear Delt", "Abdominals", "Upper Back", "Lats", "Biceps", "Triceps", "Forearms", "Erectors"]
+            lower_body_muscles = ["Quads", "Hamstrings", "Calves", "Adductors", "Abductors", "Glutes"]
+
+            with radar_col1:
+                st.subheader(f"Upper Body Allocation (Week {selected_week})")
+                upper_vols = {m: muscle_vols.get(m, 0) for m in upper_body_muscles}
+                if sum(upper_vols.values()) > 0:
+                    radar_df_u = pd.DataFrame(dict(r=list(upper_vols.values()), theta=list(upper_vols.keys())))
+                    fig_u = px.line_polar(radar_df_u, r="r", theta="theta", line_close=True, markers=True, color_discrete_sequence=["#4C78A8"])
+                    fig_u.update_traces(fill="toself", fillcolor="rgba(76, 120, 168, 0.4)")
+                    fig_u.update_layout(polar=dict(radialaxis=dict(visible=True)), showlegend=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+                    st.plotly_chart(fig_u, use_container_width=True)
+                else:
+                    st.caption("No upper body volume logged in this microcycle.")
+
+            with radar_col2:
+                st.subheader(f"Lower Body Allocation (Week {selected_week})")
+                lower_vols = {m: muscle_vols.get(m, 0) for m in lower_body_muscles}
+                if sum(lower_vols.values()) > 0:
+                    radar_df_l = pd.DataFrame(dict(r=list(lower_vols.values()), theta=list(lower_vols.keys())))
+                    fig_l = px.line_polar(radar_df_l, r="r", theta="theta", line_close=True, markers=True, color_discrete_sequence=["#54A24B"])
+                    fig_l.update_traces(fill="toself", fillcolor="rgba(84, 162, 75, 0.4)")
+                    fig_l.update_layout(polar=dict(radialaxis=dict(visible=True)), showlegend=False, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+                    st.plotly_chart(fig_l, use_container_width=True)
+                else:
+                    st.caption("No lower body volume logged in this microcycle.")
+
+            st.divider()
+
+            st.subheader("📈 Strength Adaptation: e1RM Progression")
+            st.caption("Tracking true neuromuscular adaptation via Epley Formula (factoring Reps in Reserve) alongside absolute load.")
+
+            unique_exercises = vol_df["exercise_name"].unique()
+            if len(unique_exercises) > 0:
+                c_select, c_metric = st.columns([1, 1])
+                with c_select:
+                    sel_ex = st.selectbox("Select Movement to Analyse", unique_exercises)
+
+                ex_trend = vol_df[vol_df["exercise_name"] == sel_ex].groupby("week_num").agg(
+                    Max_e1RM=("e1RM", "max"),
+                    Max_Weight=("weight_val", "max"),
+                ).reset_index()
+
+                max_e1rm_achieved = ex_trend["Max_e1RM"].max()
+
+                with c_metric:
+                    u_age = active_user_data["age"]
+                    u_height = active_user_data["height"]
+                    u_gender = active_user_data["gender"]
+
+                    if avg_overall_bm > 0 and pd.notna(u_age) and pd.notna(u_height) and pd.notna(u_gender):
+                        pop_norm = anthropometric_norm_model(sel_ex, int(u_age), float(u_height), str(u_gender), float(avg_overall_bm))
+                        if pop_norm:
+                            diff_pct = ((max_e1rm_achieved - pop_norm) / pop_norm) * 100
+                            diff_str = f"+{diff_pct:.1f}%" if diff_pct > 0 else f"{diff_pct:.1f}%"
+                            st.metric(label=f"Strength vs Population Baseline ({sel_ex.title()})", value=f"{max_e1rm_achieved:.1f} kg", delta=diff_str)
+                            st.caption(f"*Expected baseline for {str(u_gender).lower()}, age {int(u_age)}: ~{pop_norm:.1f} kg*")
+                        else:
+                            st.caption("Normative demographic data unavailable for this specific isolation movement.")
+                    else:
+                        st.info("Log your daily body mass in the microcycle tabs to generate anthropometric comparisons.")
+
+                fig_e1rm = go.Figure()
+                fig_e1rm.add_trace(go.Scatter(
+                    x=ex_trend["week_num"],
+                    y=ex_trend["Max_e1RM"],
+                    mode="lines+markers",
+                    name="Estimated 1RM (e1RM)",
+                    line=dict(color="#F58518", width=4),
+                    marker=dict(size=10, symbol="circle"),
+                ))
+                fig_e1rm.add_trace(go.Scatter(
+                    x=ex_trend["week_num"],
+                    y=ex_trend["Max_Weight"],
+                    mode="lines+markers",
+                    name="Heaviest Working Load",
+                    line=dict(color="#888888", width=2, dash="dash"),
+                    marker=dict(size=8, symbol="square"),
+                ))
+                fig_e1rm.update_layout(
+                    xaxis=dict(tickmode="linear", dtick=1, title="Microcycle (Week)", showgrid=False),
+                    yaxis=dict(title="Load (kg)", showgrid=True, gridcolor="rgba(255,255,255,0.1)"),
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                    margin=dict(l=0, r=0, t=40, b=0),
+                )
+                st.plotly_chart(fig_e1rm, use_container_width=True)
 
 
 # --- ISOLATED FRAGMENT FOR DAILY LOGGING ---
@@ -736,21 +902,23 @@ def render_daily_tracker(day_id: int, day_name: str, selected_week: int, selecte
             })
 
     initial_df = pd.DataFrame(grid_data)
+    exercise_col_width = compute_text_column_width(exercises_df["name"].tolist(), header="Exercise")
+
     edited_df = st.data_editor(
         initial_df,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "ex_id": None,
             "set_num": None,
-            "Exercise": st.column_config.TextColumn("Exercise", disabled=True),
-            "Set #": st.column_config.NumberColumn("Set #", disabled=True),
-            "Reps": st.column_config.TextColumn("Reps", disabled=True),
-            "RIR": st.column_config.TextColumn("RIR", disabled=True),
-            "Prev Weight": st.column_config.TextColumn("Prev Weight", disabled=True),
-            "Prev Reps": st.column_config.TextColumn("Prev Reps", disabled=True),
-            "Weight Input": st.column_config.TextColumn("Weight Input"),
-            "Reps Input": st.column_config.TextColumn("Reps Input"),
+            "Exercise": st.column_config.TextColumn("Exercise", disabled=True, width=exercise_col_width, pinned=False),
+            "Set #": st.column_config.NumberColumn("Set #", disabled=True, width=60),
+            "Reps": st.column_config.TextColumn("Reps", disabled=True, width=75),
+            "RIR": st.column_config.TextColumn("RIR", disabled=True, width=60),
+            "Weight Input": st.column_config.TextColumn("Weight Input", width=105),
+            "Reps Input": st.column_config.TextColumn("Reps Input", width=95),
+            "Prev Weight": st.column_config.TextColumn("Prev Weight", disabled=True, width=95),
+            "Prev Reps": st.column_config.TextColumn("Prev Reps", disabled=True, width=85),
         },
         key=f"editor_{day_id}_wk_{selected_week}",
     )
@@ -790,7 +958,8 @@ def render_daily_tracker(day_id: int, day_name: str, selected_week: int, selecte
             st.rerun()
 
 
-# --- TABS 1+: RENDER FRAGMENTS ---
+# --- TABS 1+: RENDER ONLY THE ACTIVE TAB ---
 for idx, row in days_df.iterrows():
     with tabs[idx + 1]:
-        render_daily_tracker(int(row["id"]), str(row["day_name"]), selected_week, selected_meso_id)
+        if tabs[idx + 1].open is not False:
+            render_daily_tracker(int(row["id"]), str(row["day_name"]), selected_week, selected_meso_id)
