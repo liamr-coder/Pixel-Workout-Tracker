@@ -1,0 +1,51 @@
+@'
+name: Keep Streamlit App Awake
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-streamlit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright Chromium
+        run: |
+          pip install playwright
+          playwright install chromium
+
+      - name: Visit app and wake if hibernated
+        run: |
+          python - << 'EOF'
+          import re
+          from playwright.sync_api import sync_playwright
+
+          APP_URL = "https://pixelworkouttracker.streamlit.app/"
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              page.goto(APP_URL, wait_until="domcontentloaded", timeout=60000)
+              page.wait_for_timeout(8000)
+
+              wake_btn = page.get_by_role(
+                  "button", name=re.compile(r"get this app back up", re.I)
+              )
+              if wake_btn.count() > 0 and wake_btn.first.is_visible():
+                  print("App was hibernated; clicking wake button...")
+                  wake_btn.first.click()
+                  page.wait_for_timeout(45000)
+
+              # Hold an active WebSocket session briefly to reset the 12-hour idle timer
+              page.wait_for_timeout(15000)
+              print("Keep-alive visit completed:", page.title())
+              browser.close()
+          EOF
+'@ | Set-Content -Path .github\workflows\keep_alive.yml -Encoding Ascii
