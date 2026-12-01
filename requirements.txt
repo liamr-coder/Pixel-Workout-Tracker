@@ -1,4 +1,4 @@
-streamlit
+streamlit>=1.55.0
 pandas
 plotly
 sqlalchemy>=2.0.0
